@@ -30,10 +30,10 @@ GROQ_MODEL = "llama-3.1-8b-instant"
 # Different quota pool, so it picks up when Groq is saturated.
 CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
 # Two Cerebras tiers: big model first (best quality), small model as backup.
-# Different models = different queue pools, so if Qwen's overloaded we still
-# have Cerebras capacity before falling over to Gemini.
-CEREBRAS_MODEL_BIG = "qwen-3-235b-a22b-instruct-2507"  # 235B params, smart
-CEREBRAS_MODEL_SMALL = "llama3.1-8b"  # 8B, fast and always available
+# Different models = different queue pools, so if the big model is overloaded we
+# still have Cerebras capacity before falling over to Gemini.
+CEREBRAS_MODEL_BIG = "gpt-oss-120b"  # GPT-OSS 120B
+CEREBRAS_MODEL_SMALL = "zai-glm-4.7"  # Z.ai GLM 4.7 (separate queue pool)
 
 # Gemini exposes an OpenAI-compatible endpoint. Third-tier fallback with its own quota pool.
 # Note: 2.0 Flash is existing-customers-only as of March 2026; 2.5 Flash is available to new accounts.
