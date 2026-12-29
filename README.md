@@ -50,7 +50,7 @@ Ocular reads all of it — and lets you ask questions about it.
 
 ### Backend (serverless chat only)
 - **FastAPI on Vercel** — stateless `/api/chat` endpoint
-- **Multi-provider LLM fallback** — Groq LLaMA 3.1 8B primary, Cerebras Qwen 3 235B + Cerebras Llama 8B + Gemini 2.5 Flash fallbacks
+- **Multi-provider LLM fallback** — Groq GPT-OSS 120B primary, with Groq GPT-OSS 20B, Gemini 3.5 Flash-Lite and Cerebras GPT-OSS 120B as fallbacks
 - **Streaming SSE** — tokens streamed as they're generated
 - **RAG retrieval** — top-K most relevant document chunks injected as context per query
 
