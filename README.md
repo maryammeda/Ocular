@@ -2,7 +2,7 @@
 
 **Live:** [ocular-app.tech](https://ocular-app.tech)
 
-A personal AI search engine that reads every word inside your files — PDFs, screenshots, Google Docs, scans, receipts — and lets you chat with them. Indexing and search run 100% in your browser, so your files never leave your device; only the snippets needed to answer a chat question are sent to the AI model.
+A personal AI search engine that reads every word inside your files — PDFs, screenshots, Google Docs, scanned images, receipts — and lets you chat with them. Indexing and search run 100% in your browser, so your files never leave your device; only the snippets needed to answer a chat question are sent to the AI model.
 
 ![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=flat&logo=fastapi)
