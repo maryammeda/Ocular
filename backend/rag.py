@@ -8,7 +8,7 @@ import httpx
 from backend.prompts import SYSTEM_PROMPT
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "openai/gpt-oss-120b"
+MODEL = "llama-3.1-8b-instant"
 
 
 def _sse(event, data):
@@ -108,7 +108,6 @@ def stream_response(question: str, client_sources: Optional[list] = None, histor
                     "model": MODEL,
                     "stream": True,
                     "messages": messages,
-                    "reasoning_effort": "low",
                 },
                 headers={
                     "Authorization": f"Bearer {api_key}",

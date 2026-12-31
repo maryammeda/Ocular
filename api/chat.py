@@ -24,24 +24,21 @@ except ImportError:
 app = FastAPI()
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-# Rate limits are per model, so the smaller model still works when the big one is saturated.
-GROQ_MODEL_BIG = "openai/gpt-oss-120b"
-GROQ_MODEL_SMALL = "openai/gpt-oss-20b"
+GROQ_MODEL = "llama-3.1-8b-instant"
 
-# Gemini exposes an OpenAI-compatible endpoint. Flash-Lite starts answering in ~2s;
-# the larger Flash models can take far longer than our timeout to send a first token.
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-
-# Cerebras needs billing enabled on the account (returns 402 otherwise), so it goes last.
+# Cerebras runs the same Llama models with 2x Groq's TPM (60k vs 30k).
+# Different quota pool, so it picks up when Groq is saturated.
 CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
-CEREBRAS_MODEL = "gpt-oss-120b"
+# Two Cerebras tiers: big model first (best quality), small model as backup.
+# Different models = different queue pools, so if the big model is overloaded we
+# still have Cerebras capacity before falling over to Gemini.
+CEREBRAS_MODEL_BIG = "gpt-oss-120b"  # GPT-OSS 120B
+CEREBRAS_MODEL_SMALL = "zai-glm-4.7"  # Z.ai GLM 4.7 (separate queue pool)
 
-# GPT-OSS models reason before answering. Low effort keeps the first token fast.
-LOW_REASONING = {"reasoning_effort": "low"}
-
-# Per-provider timeout. Four providers have to fit inside Vercel's 60s maxDuration.
-PROVIDER_TIMEOUT = 12.0
+# Gemini exposes an OpenAI-compatible endpoint. Third-tier fallback with its own quota pool.
+# Note: 2.0 Flash is existing-customers-only as of March 2026; 2.5 Flash is available to new accounts.
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_MODEL = "gemini-2.5-flash"
 
 
 class ChatSource(BaseModel):
@@ -108,7 +105,7 @@ def build_context(question, sources):
 User question: {question}"""
 
 
-def _try_provider(url, api_key, model, messages, extra=None, timeout=PROVIDER_TIMEOUT):
+def _try_provider(url, api_key, model, messages, timeout=9.0):
     """Attempt to stream from an OpenAI-compatible provider.
 
     Yields tuples: ('ratelimit', None) if 429, ('error', msg) on other errors,
@@ -118,7 +115,7 @@ def _try_provider(url, api_key, model, messages, extra=None, timeout=PROVIDER_TI
         with httpx.stream(
             "POST",
             url,
-            json={"model": model, "stream": True, "messages": messages, **(extra or {})},
+            json={"model": model, "stream": True, "messages": messages},
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=timeout,
         ) as response:
@@ -194,22 +191,23 @@ def stream_response(question, sources, history=None):
         messages.extend(history)
     messages.append({"role": "user", "content": user_content})
 
-    # Build provider chain, fastest and most reliable first.
+    # Build provider chain — each has an independent quota pool.
+    # Order: Groq (fastest) → Cerebras-235B (smart) → Cerebras-8B (backup, different queue) → Gemini (ceiling).
     providers = []
     if groq_key:
-        providers.append(("Groq 120B", GROQ_URL, groq_key, GROQ_MODEL_BIG, LOW_REASONING))
-        providers.append(("Groq 20B", GROQ_URL, groq_key, GROQ_MODEL_SMALL, LOW_REASONING))
-    if gemini_key:
-        providers.append(("Gemini", GEMINI_URL, gemini_key, GEMINI_MODEL, None))
+        providers.append(("Groq", GROQ_URL, groq_key, GROQ_MODEL))
     if cerebras_key:
-        providers.append(("Cerebras", CEREBRAS_URL, cerebras_key, CEREBRAS_MODEL, LOW_REASONING))
+        providers.append(("Cerebras-235B", CEREBRAS_URL, cerebras_key, CEREBRAS_MODEL_BIG))
+        providers.append(("Cerebras-8B", CEREBRAS_URL, cerebras_key, CEREBRAS_MODEL_SMALL))
+    if gemini_key:
+        providers.append(("Gemini", GEMINI_URL, gemini_key, GEMINI_MODEL))
 
     # Track what happened with each provider for debugging
     provider_outcomes = []
-    for provider_name, url, key, model, extra in providers:
+    for provider_name, url, key, model in providers:
         any_token = False
         outcome = None
-        for event_type, payload in _try_provider(url, key, model, messages, extra):
+        for event_type, payload in _try_provider(url, key, model, messages):
             if event_type == "token":
                 any_token = True
                 yield f"event: token\ndata: {json.dumps({'text': payload})}\n\n"
@@ -228,13 +226,9 @@ def stream_response(question, sources, history=None):
                 break
         if outcome:
             provider_outcomes.append(outcome)
-            print(f"[chat] {outcome}", file=sys.stderr)
 
-    # All providers exhausted. Details are in the logs; users get a readable message.
-    if provider_outcomes and all(o.endswith("rate-limited") for o in provider_outcomes):
-        final_msg = "Ocular AI is getting a lot of requests right now. Please try again in a minute."
-    else:
-        final_msg = "Ocular AI couldn't get an answer right now. Please try again in a moment."
+    # All providers exhausted — surface the full chain of failures
+    final_msg = "All AI providers failed: " + " | ".join(provider_outcomes) if provider_outcomes else "No AI providers configured."
     yield f"event: error\ndata: {json.dumps({'message': final_msg})}\n\n"
 
 
