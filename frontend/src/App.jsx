@@ -2,7 +2,9 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { Search, FolderOpen, Upload, Loader2, FileText, FileCode, FileImage, File, CheckCircle2, AlertCircle, X, Clock, Trash2, Sparkles, Plus, MessageCircle, Cloud, ArrowUp, ScanLine, Copy, Download, HardDrive } from 'lucide-react'
 import { motion, AnimatePresence, useScroll, useTransform } from 'framer-motion'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { engine } from './engine'
+import { selectSources } from './retrieval'
 import { authorize, listFiles, downloadFile, pickFiles } from './gdrive'
 import ApertureCanvas from './ApertureCanvas'
 import ParticleCanvas from './ParticleCanvas'
@@ -18,7 +20,6 @@ const FILTER_GROUPS = [
   { id: 'images', label: 'Images',    match: ft => ['png','PNG','jpg','JPG','jpeg','JPEG','gif','GIF','webp','WEBP','image'].includes(ft) },
   { id: 'gdocs',  label: 'Google Docs', match: ft => ft === 'GDOC' },
   { id: 'sheets', label: 'Sheets',    match: ft => ft === 'GSHEET' },
-  { id: 'code',   label: 'Code',      match: ft => ['py','js','jsx','ts','tsx','html','css','json','sql','sh'].includes(ft) },
 ]
 
 const fileIconMap = {
@@ -475,19 +476,8 @@ function ChatPanel({ open, onClose, indexedCount, onSearchFile }) {
     try {
       if (!engine.documents?.length) throw new Error('No documents indexed yet. Scan a folder or connect Google Drive first.')
 
-      // Retrieve only the most relevant documents for this question
-      let relevant = engine.retrieve(q, 15)
-      if (!relevant.length) {
-        // Fallback: if retrieve finds nothing (e.g. very generic question), send first 15 docs
-        relevant = engine.documents.slice(0, 15)
-      }
-
-      // Look up full content from engine.documents and give each doc up to 5000 chars
-      const sources = relevant.map(doc => {
-        const full = engine.getDocument(doc.filepath)
-        const content = (full?.content || doc.content || '').slice(0, 5000)
-        return { filename: doc.filename, filepath: doc.filepath, content }
-      }).filter(s => s.content.length > 0)
+      const previousQuestion = messages.filter(m => m.role === 'user').at(-1)?.text
+      const { sources, broad, totalFiles } = selectSources(engine.documents, q, previousQuestion)
 
       // Build conversation history from last 3 completed exchanges
       const history = []
@@ -502,13 +492,15 @@ function ChatPanel({ open, onClose, indexedCount, onSearchFile }) {
       const res = await fetch(`${API_URL}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, sources, history: history.slice(-6) }),
+        body: JSON.stringify({ question: q, sources, broad, total_files: totalFiles, history: history.slice(-6) }),
       })
       if (!res.ok) throw new Error(`Server error: ${res.status}`)
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      // Lives outside the read loop: an event's name and data can arrive in separate chunks
+      let currentEvent = ''
 
       while (true) {
         const { done, value } = await reader.read()
@@ -518,7 +510,6 @@ function ChatPanel({ open, onClose, indexedCount, onSearchFile }) {
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
 
-        let currentEvent = ''
         for (const line of lines) {
           if (line.startsWith('event: ')) {
             currentEvent = line.slice(7).trim()
@@ -704,12 +695,14 @@ function ChatPanel({ open, onClose, indexedCount, onSearchFile }) {
                           ) : msg.text ? (
                             <div className="text-[0.85rem] text-white/70 leading-relaxed prose prose-invert prose-sm max-w-none
                               [&_p]:mb-2 [&_p:last-child]:mb-0
-                              [&_ul]:mb-2 [&_ol]:mb-2 [&_li]:mb-0.5
+                              [&_ul]:mb-2 [&_ul]:pl-5 [&_ul]:list-disc [&_ol]:mb-2 [&_ol]:pl-5 [&_ol]:list-decimal [&_li]:mb-0.5
+                              [&_table]:block [&_table]:overflow-x-auto [&_table]:mb-2 [&_th]:text-left [&_th]:text-white/90
+                              [&_th]:border [&_td]:border [&_th]:border-white/[0.1] [&_td]:border-white/[0.1] [&_th]:px-2 [&_td]:px-2 [&_th]:py-1 [&_td]:py-1 [&_td]:align-top
                               [&_code]:bg-white/[0.08] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-[12px]
                               [&_pre]:bg-white/[0.05] [&_pre]:border [&_pre]:border-white/[0.08] [&_pre]:rounded-xl [&_pre]:p-3 [&_pre]:overflow-x-auto
                               [&_strong]:text-white/90 [&_h1]:text-white/90 [&_h2]:text-white/90 [&_h3]:text-white/90
                               [&_a]:text-white/60 [&_a]:underline" style={{ fontWeight: 300 }}>
-                              <ReactMarkdown>{msg.text}</ReactMarkdown>
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text.replace(/<br\s*\/?>/gi, ' ')}</ReactMarkdown>
                             </div>
                           ) : loading && i === messages.length - 1 ? (
                             <TypingDots />

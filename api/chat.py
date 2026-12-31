@@ -23,22 +23,21 @@ except ImportError:
 
 app = FastAPI()
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.1-8b-instant"
-
-# Cerebras runs the same Llama models with 2x Groq's TPM (60k vs 30k).
-# Different quota pool, so it picks up when Groq is saturated.
-CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
-# Two Cerebras tiers: big model first (best quality), small model as backup.
-# Different models = different queue pools, so if the big model is overloaded we
-# still have Cerebras capacity before falling over to Gemini.
-CEREBRAS_MODEL_BIG = "gpt-oss-120b"  # GPT-OSS 120B
-CEREBRAS_MODEL_SMALL = "zai-glm-4.7"  # Z.ai GLM 4.7 (separate queue pool)
-
-# Gemini exposes an OpenAI-compatible endpoint. Third-tier fallback with its own quota pool.
-# Note: 2.0 Flash is existing-customers-only as of March 2026; 2.5 Flash is available to new accounts.
+# Both providers expose OpenAI-compatible endpoints.
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_MODEL = "gemini-2.5-flash"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Tried in order until one answers: (name, url, API key env var, model, extra params).
+# GPT-OSS is last because it tends to answer with wide tables that don't suit the chat panel.
+PROVIDERS = [
+    ("Gemini 3.5 Flash-Lite", GEMINI_URL, "GEMINI_API_KEY", "gemini-3.5-flash-lite", {}),
+    ("Gemini 2.5 Flash", GEMINI_URL, "GEMINI_API_KEY", "gemini-2.5-flash", {}),
+    ("Groq Qwen 27B", GROQ_URL, "GROQ_API_KEY", "qwen/qwen3.8-27b", {}),
+    ("Groq GPT-OSS 120B", GROQ_URL, "GROQ_API_KEY", "openai/gpt-oss-120b", {"reasoning_effort": "low"}),
+]
+
+BUSY_MESSAGE = "Ocular AI is getting a lot of requests right now. Please try again in a minute."
+FAILED_MESSAGE = "Ocular AI couldn't get an answer right now. Please try again in a moment."
 
 
 class ChatSource(BaseModel):
@@ -50,62 +49,48 @@ class ChatSource(BaseModel):
 class ChatRequest(BaseModel):
     question: str
     sources: list[ChatSource] = []
+    broad: bool = False
+    total_files: int = 0
     history: list[dict] = []
 
 
-_STOPWORDS = {
-    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
-    "have", "has", "had", "do", "does", "did", "will", "would", "could",
-    "should", "can", "may", "might", "about", "above", "after", "again",
-    "all", "also", "am", "and", "any", "at", "because", "before", "between",
-    "both", "but", "by", "down", "during", "each", "few", "for", "from",
-    "further", "get", "got", "he", "her", "here", "hers", "herself", "him",
-    "himself", "his", "how", "i", "if", "in", "into", "it", "its", "itself",
-    "just", "me", "more", "most", "my", "myself", "no", "nor", "not", "now",
-    "of", "off", "on", "once", "only", "or", "other", "our", "ours", "out",
-    "over", "own", "same", "she", "so", "some", "such", "than", "that",
-    "their", "theirs", "them", "themselves", "then", "there", "these", "they",
-    "this", "those", "through", "to", "too", "under", "until", "up", "very",
-    "we", "what", "when", "where", "which", "while", "who", "whom", "why",
-    "with", "you", "your", "yours", "tell", "find", "show", "give",
-}
+# The browser picks the files and passages, since only it has the full text.
+# These limits just keep a request inside the providers' free-tier token quotas.
+MAX_SOURCES = 30
+MAX_SOURCE_CHARS = 4000
+MAX_TOTAL_CHARS = 13000
 
 
-def _top_sources(question: str, sources: list, top_n: int = 6) -> list:
-    """Score sources by keyword relevance and return the top N most relevant.
-    Uses length > 1 filter + stopwords — this keeps important short tokens
-    like numbers ('42', '2025') that were being silently dropped before."""
-    words = [w.lower().strip(".,!?;:\"'") for w in question.split()]
-    words = [w for w in words if len(w) > 1 and w not in _STOPWORDS]
-    if not words:
-        return sources[:top_n]
-    scored = []
-    for s in sources:
-        content_lower = (s.get("content") or "").lower()
-        filename_lower = (s.get("filename") or "").lower()
-        # Filename matches are weighted 3x — strong signal of relevance
-        score = sum(content_lower.count(w) for w in words)
-        score += sum(filename_lower.count(w) for w in words) * 3
-        scored.append((score, s))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    relevant = [s for sc, s in scored if sc > 0]
-    return (relevant or [s for _, s in scored])[:top_n]
+def _limit_sources(sources):
+    limited, total = [], 0
+    for s in sources[:MAX_SOURCES]:
+        content = s["content"][:min(MAX_SOURCE_CHARS, MAX_TOTAL_CHARS - total)]
+        if not content:
+            break
+        total += len(content)
+        limited.append({**s, "content": content})
+    return limited
 
 
-def build_context(question, sources):
+def build_context(question, sources, broad=False, total_files=0):
     context_parts = []
     for i, src in enumerate(sources, 1):
-        content = (src.get("content") or "")[:2000]
-        context_parts.append(f"--- Source {i}: {src['filename']} ---\n{content}\n")
+        context_parts.append(f"--- Source {i}: {src['filename']} ---\n{src['content']}\n")
     context_block = "\n".join(context_parts)
+
+    note = ""
+    if broad:
+        note = "\nThis is a question about the whole collection. The sources above show the beginning of each file. Cover all of them, grouping related files together.\n"
+        if total_files > len(sources):
+            note += f"They are a sample of {len(sources)} out of {total_files} files. Start your answer by telling the user it is based on {len(sources)} of their {total_files} files.\n"
     return f"""== DOCUMENT SOURCES ==
 {context_block}
 == END SOURCES ==
-
+{note}
 User question: {question}"""
 
 
-def _try_provider(url, api_key, model, messages, timeout=9.0):
+def _try_provider(url, api_key, model, messages, extra=None, timeout=9.0):
     """Attempt to stream from an OpenAI-compatible provider.
 
     Yields tuples: ('ratelimit', None) if 429, ('error', msg) on other errors,
@@ -115,7 +100,7 @@ def _try_provider(url, api_key, model, messages, timeout=9.0):
         with httpx.stream(
             "POST",
             url,
-            json={"model": model, "stream": True, "messages": messages},
+            json={"model": model, "stream": True, "messages": messages, **(extra or {})},
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=timeout,
         ) as response:
@@ -166,11 +151,13 @@ def _try_provider(url, api_key, model, messages, timeout=9.0):
             yield ("error", msg)
 
 
-def stream_response(question, sources, history=None):
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not any([groq_key, cerebras_key, gemini_key]):
+def stream_response(question, sources, history=None, broad=False, total_files=0):
+    providers = []
+    for name, url, key_var, model, extra in PROVIDERS:
+        key = os.getenv(key_var, "").strip()
+        if key:
+            providers.append((name, url, key, model, extra))
+    if not providers:
         yield f"event: error\ndata: {json.dumps({'message': 'Ocular AI is not configured yet.'})}\n\n"
         return
 
@@ -178,12 +165,12 @@ def stream_response(question, sources, history=None):
         yield f"event: error\ndata: {json.dumps({'message': 'No relevant documents found. Index some files first.'})}\n\n"
         return
 
-    sources = _top_sources(question, sources, top_n=6)
+    sources = _limit_sources(sources)
 
     source_list = [{"filename": s["filename"], "filepath": s["filepath"]} for s in sources]
     yield f"event: sources\ndata: {json.dumps(source_list)}\n\n"
 
-    user_content = build_context(question, sources)
+    user_content = build_context(question, sources, broad, total_files)
 
     # Build message thread: system → past exchanges → current question
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -191,23 +178,11 @@ def stream_response(question, sources, history=None):
         messages.extend(history)
     messages.append({"role": "user", "content": user_content})
 
-    # Build provider chain — each has an independent quota pool.
-    # Order: Groq (fastest) → Cerebras-235B (smart) → Cerebras-8B (backup, different queue) → Gemini (ceiling).
-    providers = []
-    if groq_key:
-        providers.append(("Groq", GROQ_URL, groq_key, GROQ_MODEL))
-    if cerebras_key:
-        providers.append(("Cerebras-235B", CEREBRAS_URL, cerebras_key, CEREBRAS_MODEL_BIG))
-        providers.append(("Cerebras-8B", CEREBRAS_URL, cerebras_key, CEREBRAS_MODEL_SMALL))
-    if gemini_key:
-        providers.append(("Gemini", GEMINI_URL, gemini_key, GEMINI_MODEL))
-
-    # Track what happened with each provider for debugging
-    provider_outcomes = []
-    for provider_name, url, key, model in providers:
+    all_rate_limited = True
+    for provider_name, url, key, model, extra in providers:
         any_token = False
         outcome = None
-        for event_type, payload in _try_provider(url, key, model, messages):
+        for event_type, payload in _try_provider(url, key, model, messages, extra):
             if event_type == "token":
                 any_token = True
                 yield f"event: token\ndata: {json.dumps({'text': payload})}\n\n"
@@ -219,16 +194,18 @@ def stream_response(question, sources, history=None):
                 break
             elif event_type == "error":
                 outcome = f"{provider_name}: {payload}"
+                all_rate_limited = False
                 if any_token:
                     # Already streamed partial response, can't fail over
-                    yield f"event: error\ndata: {json.dumps({'message': outcome})}\n\n"
+                    print(f"[chat] {outcome} (mid-answer)", file=sys.stderr)
+                    yield f"event: error\ndata: {json.dumps({'message': FAILED_MESSAGE})}\n\n"
                     return
                 break
         if outcome:
-            provider_outcomes.append(outcome)
+            print(f"[chat] {outcome}", file=sys.stderr)
 
-    # All providers exhausted — surface the full chain of failures
-    final_msg = "All AI providers failed: " + " | ".join(provider_outcomes) if provider_outcomes else "No AI providers configured."
+    # Every provider failed. Details are in the logs; the user gets a readable message.
+    final_msg = BUSY_MESSAGE if all_rate_limited else FAILED_MESSAGE
     yield f"event: error\ndata: {json.dumps({'message': final_msg})}\n\n"
 
 
@@ -236,7 +213,7 @@ def stream_response(question, sources, history=None):
 def chat(request: ChatRequest):
     sources = [s.model_dump() for s in request.sources]
     return StreamingResponse(
-        stream_response(request.question, sources, history=request.history),
+        stream_response(request.question, sources, request.history, request.broad, request.total_files),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

@@ -50,7 +50,7 @@ Ocular reads all of it — and lets you ask questions about it.
 
 ### Backend (serverless chat only)
 - **FastAPI on Vercel** — stateless `/api/chat` endpoint
-- **Multi-provider LLM fallback** — Groq LLaMA 3.1 8B primary, Cerebras Qwen 3 235B + Cerebras Llama 8B + Gemini 2.5 Flash fallbacks
+- **Multi-provider LLM fallback** — Gemini 3.5 Flash-Lite primary, with Gemini 2.5 Flash, Groq Qwen 3.8 27B and Groq GPT-OSS 120B as fallbacks
 - **Streaming SSE** — tokens streamed as they're generated
 - **RAG retrieval** — top-K most relevant document chunks injected as context per query
 
@@ -89,9 +89,8 @@ cd frontend && npm install && cd ..
 
 Create `.env` in the project root:
 ```env
-GROQ_API_KEY=your_groq_key
-CEREBRAS_API_KEY=your_cerebras_key     # optional fallback
-GEMINI_API_KEY=your_gemini_key         # optional fallback
+GEMINI_API_KEY=your_gemini_key
+GROQ_API_KEY=your_groq_key             # optional fallback
 ```
 
 Create `frontend/.env`:
@@ -102,7 +101,6 @@ VITE_GOOGLE_API_KEY=your_google_api_key
 
 Free API keys:
 - Groq: [console.groq.com](https://console.groq.com)
-- Cerebras: [cloud.cerebras.ai](https://cloud.cerebras.ai)
 - Gemini: [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
 
 ### Run
@@ -126,7 +124,7 @@ The production site (`ocular-app.tech`) is deployed on Vercel. `vercel.json` con
 | OCR | Tesseract.js (WASM) |
 | File access | File System Access API |
 | Backend | FastAPI (Vercel serverless) |
-| LLM providers | Groq, Cerebras, Gemini (multi-tier fallback) |
+| LLM providers | Gemini, Groq (multi-tier fallback) |
 | Auth (optional) | Google OAuth2 + Picker API |
 
 ## License

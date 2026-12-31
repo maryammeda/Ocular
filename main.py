@@ -7,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from api.chat import chat
 from backend.db import DocumentDB, _sanitize_fts_query
 from backend.crawler import FileCrawler
 from backend.watcher import FileWatcher
@@ -159,25 +160,8 @@ def serve_file(path: str):
     return FileResponse(path, media_type=media_type or "application/octet-stream")
 
 
-class ChatSource(BaseModel):
-    filename: str
-    filepath: str
-    content: str
-
-class ChatRequest(BaseModel):
-    question: str
-    sources: list[ChatSource] = []
-    history: list[dict] = []
-
-@app.post("/chat")
-def chat(request: ChatRequest):
-    from backend.rag import stream_response
-    client_sources = [s.model_dump() for s in request.sources] if request.sources else None
-    return StreamingResponse(
-        stream_response(request.question, client_sources, history=request.history or None),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+# Same handler the live site uses, so local chat behaves like production
+app.post("/api/chat")(chat)
 
 
 @app.get("/watched")
