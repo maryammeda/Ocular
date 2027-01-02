@@ -28,6 +28,34 @@ async function getPdfJs() {
   return _pdfjsLib
 }
 
+// Folder scans share one pdf.js worker. Without this, every PDF starts its own.
+let _pdfWorker = null
+async function getPdfWorker() {
+  const pdfjsLib = await getPdfJs()
+  if (!_pdfWorker || _pdfWorker.destroyed) _pdfWorker = new pdfjsLib.PDFWorker()
+  return _pdfWorker
+}
+
+// Pass a worker to reuse it; otherwise pdf.js starts one just for this PDF.
+// destroy() frees the PDF and stops its own worker, but leaves a shared one running.
+async function readPdfText(arrayBuffer, { maxPages = Infinity, worker } = {}) {
+  const pdfjsLib = await getPdfJs()
+  const task = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer), worker })
+  try {
+    const pdf = await task.promise
+    const pages = []
+    const count = Math.min(pdf.numPages, maxPages)
+    for (let i = 1; i <= count; i++) {
+      const page = await pdf.getPage(i)
+      const tc = await page.getTextContent()
+      pages.push(tc.items.map(it => it.str).join(' '))
+    }
+    return pages.join('\n').trim()
+  } finally {
+    await task.destroy()
+  }
+}
+
 // ── DOCX extraction (lazy-loaded) ─────────────────────────
 let _mammoth = null
 async function getMammoth() {
@@ -422,17 +450,8 @@ class SearchEngine {
   }
 
   async _extractPDF(file) {
-    const pdfjsLib = await getPdfJs()
-    const data = new Uint8Array(await file.arrayBuffer())
-    const pdf = await pdfjsLib.getDocument({ data }).promise
-    const pages = []
-    const maxPages = Math.min(pdf.numPages, 50)
-    for (let i = 1; i <= maxPages; i++) {
-      const page = await pdf.getPage(i)
-      const tc = await page.getTextContent()
-      pages.push(tc.items.map(it => it.str).join(' '))
-    }
-    return pages.join('\n').trim()
+    const worker = await getPdfWorker()
+    return readPdfText(await file.arrayBuffer(), { maxPages: 50, worker })
   }
 
   async _extractDOCX(file) {
@@ -535,17 +554,10 @@ class SearchEngine {
     }
   }
 
+  // Used for Drive imports, which give up on a PDF after a time limit. Each PDF gets
+  // its own worker so a stuck one can't hold up the rest.
   async extractPDFFromBuffer(arrayBuffer) {
-    const pdfjsLib = await getPdfJs()
-    const data = new Uint8Array(arrayBuffer)
-    const pdf = await pdfjsLib.getDocument({ data }).promise
-    const pages = []
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i)
-      const tc = await page.getTextContent()
-      pages.push(tc.items.map(it => it.str).join(' '))
-    }
-    return pages.join('\n').trim()
+    return readPdfText(arrayBuffer)
   }
 
   async extractDOCXFromBuffer(arrayBuffer) {
